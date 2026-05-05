@@ -109,12 +109,20 @@ defmodule Cluster.Scheduler.Server do
 
       {^task_id, task, _plan_id} ->
         new_queue = Enum.reject(state.queue, fn {id, _, _} -> id == task_id end)
-        existing_attempt = case Map.get(state.assignments, task_id) do
-          {_agent, count, _task} -> count
-          nil -> 0
-        end
-        assignments = Map.put(state.assignments, task_id, {agent_id, existing_attempt + 1, task})
-        new_state = persist(%{state | queue: new_queue, assignments: assignments})
+        # Attempts persist across fail/requeue cycles via state.attempts —
+        # the assignments map alone is not enough since fail deletes it.
+        attempt = Map.get(state.attempts, task_id, 0) + 1
+        attempts = Map.put(state.attempts, task_id, attempt)
+        assignments = Map.put(state.assignments, task_id, {agent_id, attempt, task})
+
+        new_state =
+          persist(%{
+            state
+            | queue: new_queue,
+              assignments: assignments,
+              attempts: attempts
+          })
+
         {:reply, {:ok, task}, new_state}
     end
   end
@@ -122,10 +130,18 @@ defmodule Cluster.Scheduler.Server do
   @impl true
   def handle_cast({:complete, task_id, report}, state) do
     assignments = Map.delete(state.assignments, task_id)
+    attempts = Map.delete(state.attempts, task_id)
     completed = Map.put(state.completed, task_id, report)
     plan_id = plan_id_for(state, task_id)
 
-    new_state = persist(%{state | assignments: assignments, completed: completed})
+    new_state =
+      persist(%{
+        state
+        | assignments: assignments,
+          attempts: attempts,
+          completed: completed
+      })
+
     new_state = unlock_deps(new_state, task_id)
     notify_watchdog(new_state)
     maybe_finish_plan(new_state, plan_id)
@@ -145,7 +161,15 @@ defmodule Cluster.Scheduler.Server do
 
         if attempt_count >= max_attempts do
           failed = Map.put(state.failed, task_id, reason)
-          new_state = persist(%{state | assignments: assignments, failed: failed})
+          attempts = Map.delete(state.attempts, task_id)
+
+          new_state =
+            persist(%{
+              state
+              | assignments: assignments,
+                attempts: attempts,
+                failed: failed
+            })
 
           origin_pid = get_in(state.plans, [plan_id, :origin_pid])
           if origin_pid do
@@ -220,6 +244,7 @@ defmodule Cluster.Scheduler.Server do
       queue: [],
       waiting: [],
       assignments: %{},
+      attempts: %{},
       completed: %{},
       failed: %{},
       plans: %{}

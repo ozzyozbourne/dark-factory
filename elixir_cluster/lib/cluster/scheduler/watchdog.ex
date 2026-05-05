@@ -179,6 +179,7 @@ defmodule Cluster.Scheduler.Watchdog do
 
           case capable do
             [] ->
+              maybe_dispatch_headless(task)
               offers
 
             agents ->
@@ -204,6 +205,47 @@ defmodule Cluster.Scheduler.Watchdog do
     case Map.get(offers, task_id) do
       nil -> Map.put(offers, task_id, {task, [agent_id]})
       {t, agents} -> Map.put(offers, task_id, {t, [agent_id | agents]})
+    end
+  end
+
+  # Headless fallback — when no connected WS agent can take a task and the
+  # cluster has a `pi` binary configured, spawn a PortWorker to execute it
+  # directly. The synthetic agent_id keeps the assignment record valid; the
+  # PortWorker reports back via Scheduler.Server.complete/fail just like a
+  # remote Pi agent would.
+  defp maybe_dispatch_headless(task) do
+    case Application.get_env(:elixir_cluster, :pi_binary) do
+      nil ->
+        :ok
+
+      "" ->
+        :ok
+
+      pi_path ->
+        task_id = task["id"]
+        headless_agent = "headless:" <> task_id
+
+        case Cluster.Scheduler.Server.assign(task_id, headless_agent) do
+          {:ok, _task} ->
+            spec = Cluster.Worker.PortWorker.child_spec({task, pi_path})
+
+            case Cluster.Worker.Supervisor.start_worker(spec) do
+              {:ok, _pid} ->
+                Logger.info("[Watchdog] dispatched #{task_id} to headless PortWorker")
+                :ok
+
+              {:error, {:already_started, _pid}} ->
+                :ok
+
+              {:error, reason} ->
+                Logger.error("[Watchdog] PortWorker start failed for #{task_id}: #{inspect(reason)}")
+                Cluster.Scheduler.Server.reassign(task_id)
+                :ok
+            end
+
+          {:error, _reason} ->
+            :ok
+        end
     end
   end
 end

@@ -8,18 +8,21 @@ defmodule Cluster.Worker.PortWorker do
   # Public API
   # ---------------------------------------------------------------------------
 
-  def start_link({task, pi_path}) do
-    task_id = task["id"]
-    name = Cluster.Worker.Registry.via({:port_worker, task_id})
-
-    GenServer.start_link(__MODULE__, {task, pi_path}, name: name)
+  def start_link({_task, _pi_path} = args) do
+    # No registry name — nothing looks PortWorker up externally, and using a
+    # name keyed on task_id breaks retry: when an attempt exits and the same
+    # task_id is re-dispatched, the registry CRDT can still hold the (dead)
+    # entry briefly, which makes the next start_link fail with :already_started.
+    GenServer.start_link(__MODULE__, args)
   end
 
   def child_spec({task, _pi_path} = args) do
     task_id = task["id"]
 
     %{
-      id: {__MODULE__, task_id},
+      # Include a per-spawn unique integer so the supervisor doesn't reject
+      # the second attempt on the same task_id.
+      id: {__MODULE__, task_id, :erlang.unique_integer([:positive])},
       start: {__MODULE__, :start_link, [args]},
       restart: :temporary
     }
